@@ -1,0 +1,807 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Astral Drift — Salvage Run</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #04060f; height: 100%; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center;
+         font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #wrap { position: relative; width: min(100vw, 160vh); aspect-ratio: 1280 / 800; }
+  canvas { width: 100%; height: 100%; display: block; background: #04060f;
+           border-radius: 6px; }
+  #hint { position: absolute; left: 10px; bottom: 8px; color: #5b6b8c;
+          font-size: 11px; letter-spacing: .04em; user-select: none; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="1280" height="800"></canvas>
+  <div id="hint">ASTRAL DRIFT · offline build · W A S D / arrows to fly · E to interact · click to autopilot · P pause · M mute</div>
+</div>
+<script>
+"use strict";
+/* ============================================================
+   ASTRAL DRIFT — Salvage Run
+   A complete, original space-exploration game. Runs offline from
+   static files in a desktop browser. No network, no assets:
+   all art is drawn in code, all sound is synthesized.
+   ============================================================ */
+
+// ---------- deterministic RNG ----------
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rng = mulberry32(20261204);
+function rr(a, b) { return a + rng() * (b - a); }
+
+// ---------- canvas ----------
+const cv = document.getElementById("game");
+const ctx = cv.getContext("2d");
+const W = 1280, H = 800;
+
+// ---------- world ----------
+const WORLD_R = 2600;
+const STAR = { x: 0, y: 0, r: 210 };
+const SITES = [
+  { id: "tidegate", name: "Tidegate Station", kind: "station", angle: -25, dist: 720, r: 46,
+    color: "#9fd8ff", blurb: "Home dock. Refuel and repair here — 10 cr per 25 fuel, 15 cr per 25 hull." },
+  { id: "cinder", name: "Cinder", kind: "planet", angle: -70, dist: 1050, r: 72,
+    color: "#ff7a3c", blurb: "A lava world, still cooling. Old survey drones dot its ash plains." },
+  { id: "verdant", name: "Verdant", kind: "planet", angle: 55, dist: 1350, r: 88,
+    color: "#4fd18b", blurb: "An ocean world. Something glints under the cloud deck — a downed freighter?" },
+  { id: "shallows", name: "The Shallows", kind: "field", angle: 145, dist: 1150, r: 150,
+    color: "#c9b48a", blurb: "A shattered moon's rubble. Rich ore, but the rocks bite back." },
+  { id: "echo", name: "Echo Fleet", kind: "derelict", angle: 215, dist: 1650, r: 95,
+    color: "#b9a7ff", blurb: "A ghost fleet, silent for a century. Salvage drifts between the hulls. Mines too." },
+  { id: "choir", name: "Pale Choir", kind: "planet", angle: 305, dist: 1950, r: 78,
+    color: "#cfe9ff", blurb: "An ice world that sings: frozen methane vents whistle in the dark." },
+];
+for (const s of SITES) {
+  const a = s.angle * Math.PI / 180;
+  s.x = Math.cos(a) * s.dist; s.y = Math.sin(a) * s.dist;
+  s.scanned = false;
+}
+// starfield (3 parallax layers, world space)
+const STARS = [];
+for (let l = 0; l < 3; l++)
+  for (let i = 0; i < 160; i++)
+    STARS.push({ x: rr(-WORLD_R, WORLD_R), y: rr(-WORLD_R, WORLD_R),
+                 r: rr(0.6, 1.6 + l * 0.7), tw: rr(0, 6.28), layer: l });
+// nebulae
+const NEBULAE = [];
+for (let i = 0; i < 9; i++)
+  NEBULAE.push({ x: rr(-2200, 2200), y: rr(-2200, 2200), r: rr(260, 520),
+                 hue: [265, 200, 320, 20][i % 4] });
+// asteroids (dense in The Shallows, scattered elsewhere)
+const ASTEROIDS = [];
+for (let i = 0; i < 64; i++) {
+  let x, y;
+  if (i < 40) { const a = rr(0, 6.283), d = rr(60, 300);
+    x = SITES[3].x + Math.cos(a) * d; y = SITES[3].y + Math.sin(a) * d; }
+  else { const a = rr(0, 6.283), d = rr(500, 2300);
+    x = Math.cos(a) * d; y = Math.sin(a) * d; }
+  ASTEROIDS.push({ x, y, r: rr(12, 30), ore: 3, rot: rr(0, 6.28), vr: rr(-0.3, 0.3),
+                   verts: Array.from({ length: 9 }, (_, k) => rr(0.75, 1.15)) });
+}
+// salvage pods drifting
+const PODS = [];
+for (let i = 0; i < 26; i++) {
+  const a = rr(0, 6.283), d = rr(450, 2200);
+  PODS.push({ x: Math.cos(a) * d, y: Math.sin(a) * d, val: 4 + Math.floor(rr(0, 4)) * 2,
+              taken: false, ph: rr(0, 6.28) });
+}
+// mines around Echo Fleet
+const MINES = [];
+for (let i = 0; i < 12; i++) {
+  const a = rr(0, 6.283), d = rr(140, 320);
+  MINES.push({ x: SITES[4].x + Math.cos(a) * d, y: SITES[4].y + Math.sin(a) * d,
+               r: 11, armed: true, ph: rr(0, 6.28) });
+}
+// floating score texts
+const FLOATS = [];
+
+// ---------- audio (synthesized, no assets) ----------
+let AC = null, muted = false;
+function audio() {
+  if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { AC = null; } }
+  return AC;
+}
+function tone(freq, dur, type, vol, slide) {
+  if (muted) return;
+  const ac = audio(); if (!ac) return;
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.type = type || "sine"; o.frequency.setValueAtTime(freq, ac.currentTime);
+  if (slide) o.frequency.exponentialRampToValueAtTime(slide, ac.currentTime + dur);
+  g.gain.setValueAtTime(vol || 0.08, ac.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + dur);
+  o.connect(g); g.connect(ac.destination);
+  o.start(); o.stop(ac.currentTime + dur);
+}
+const sfx = {
+  pickup() { tone(660, 0.12, "sine", 0.07, 990); },
+  scan() { tone(440, 0.25, "triangle", 0.07, 880); setTimeout(() => tone(880, 0.2, "sine", 0.05), 120); },
+  mine() { tone(220, 0.1, "square", 0.04, 180); },
+  hurt() { tone(140, 0.25, "sawtooth", 0.09, 70); },
+  dock() { tone(523, 0.15, "sine", 0.07); setTimeout(() => tone(784, 0.2, "sine", 0.06), 140); },
+  flare() { tone(180, 0.5, "sawtooth", 0.06, 90); },
+  win() { [523, 659, 784, 1046].forEach((f, i) => setTimeout(() => tone(f, 0.3, "sine", 0.07), i * 130)); },
+};
+
+// ---------- state ----------
+const ship = { x: SITES[0].x + 90, y: SITES[0].y + 40, vx: 0, vy: 0, angle: -0.6,
+               fuel: 100, hull: 100, salvage: 0, ore: 0, credits: 12 };
+let state = "title";           // title | play | paused | won | lost
+let lostReason = "";
+let elapsed = 0, missionT = 0;
+let log = [];
+let cam = { x: ship.x, y: ship.y };
+let keys = {};
+let navTarget = null;          // autopilot target {x,y,label}
+let flare = { next: 40, warn: 0, ring: -1, hit: false };   // seconds
+let burnCd = 0;
+let ePrev = false;
+let mineTimer = 0, scanProg = 0, scanSite = null;
+let shake = 0;
+let particles = [];
+let demo = new URLSearchParams(location.search).has("demo");
+const sceneParam = new URLSearchParams(location.search).get("scene");
+
+function addLog(text) {
+  log.unshift({ t: fmtTime(missionT), text });
+  if (log.length > 7) log.pop();
+}
+function fmtTime(s) {
+  s = Math.floor(s);
+  return String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0");
+}
+function addFloat(x, y, text, color) {
+  FLOATS.push({ x, y, text, color: color || "#ffe9a8", life: 1.4 });
+}
+function burst(x, y, n, color, speed) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * 6.283, s = (speed || 120) * (0.3 + Math.random() * 0.7);
+    particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s, life: 0.5 + Math.random() * 0.5, color });
+  }
+}
+function contracts() {
+  return [
+    { done: ship.salvage >= 40, label: "Recover salvage", prog: Math.min(ship.salvage, 40) + " / 40" },
+    { done: SITES.filter(s => s.kind !== "station" && s.scanned).length >= 5,
+      label: "Survey all 5 sites", prog: SITES.filter(s => s.kind !== "station" && s.scanned).length + " / 5" },
+    { done: ship.ore >= 20, label: "Mine 20 ore", prog: Math.min(ship.ore, 20) + " / 20" },
+  ];
+}
+function allDone() { return contracts().every(c => c.done); }
+function score() {
+  return Math.round(ship.credits * 10 + ship.ore * 25 + ship.salvage * 5
+    + Math.max(0, 3600 - missionT) * 0.5 + ship.hull * 2);
+}
+// ---------- input ----------
+addEventListener("keydown", (e) => {
+  keys[e.code] = true;
+  if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"].includes(e.code)) e.preventDefault();
+  if (e.code === "KeyM") muted = !muted;
+  if (e.code === "KeyP" && (state === "play" || state === "paused"))
+    state = state === "play" ? "paused" : "play";
+  if (e.code === "KeyR" && (state === "won" || state === "lost")) resetGame();
+  if (e.code === "Enter" && state === "title") { state = "play"; audio(); addLog("Left Tidegate Station. The Wake is yours, salvage-runner."); }
+});
+addEventListener("keyup", (e) => { keys[e.code] = false; });
+cv.addEventListener("mousedown", (e) => {
+  audio();
+  if (state === "title") { state = "play"; addLog("Left Tidegate Station. The Wake is yours, salvage-runner."); return; }
+  if (state !== "play") return;
+  const r = cv.getBoundingClientRect();
+  const sx = (e.clientX - r.left) / r.width * W, sy = (e.clientY - r.top) / r.height * H;
+  navTarget = { x: cam.x - W / 2 + sx, y: cam.y - H / 2 + sy };
+});
+function resetGame() {
+  ship.x = SITES[0].x + 90; ship.y = SITES[0].y + 40; ship.vx = 0; ship.vy = 0; ship.angle = -0.6;
+  ship.fuel = 100; ship.hull = 100; ship.salvage = 0; ship.ore = 0; ship.credits = 12;
+  SITES.forEach(s => s.scanned = false);
+  PODS.forEach(p => p.taken = false);
+  ASTEROIDS.forEach(a => a.ore = 3);
+  MINES.forEach(m => m.armed = true);
+  log = []; missionT = 0; flare = { next: 40, warn: 0, ring: -1 };
+  navTarget = null; state = "play";
+  addLog("New run. Contracts: 40 salvage, 5 surveys, 20 ore — then come home rich.");
+}
+
+// ---------- helpers ----------
+function dist(a, b) { const dx = a.x - b.x, dy = a.y - b.y; return Math.hypot(dx, dy); }
+function nearestSite(maxD) {
+  let best = null, bd = maxD;
+  for (const s of SITES) { const d = dist(ship, s); if (d < bd) { bd = d; best = s; } }
+  return best;
+}
+function damage(amount, why) {
+  if (state !== "play") return;
+  ship.hull -= amount; shake = Math.max(shake, 8); sfx.hurt();
+  burst(ship.x, ship.y, 14, "#ff6a4d", 160);
+  addLog("Hull -" + amount + ": " + why + " (" + Math.max(0, Math.round(ship.hull)) + " left)");
+  if (ship.hull <= 0) { ship.hull = 0; state = "lost"; lostReason = why; }
+}
+function interact() {
+  const site = nearestSite(260);
+  if (site) {
+    if (site.kind === "station") {
+      if (ship.credits >= 10 && ship.fuel < 100) {
+        ship.credits -= 10; ship.fuel = Math.min(100, ship.fuel + 25);
+        addLog("Docked at Tidegate: +25 fuel for 10 cr."); sfx.dock();
+      } else if (ship.credits >= 15 && ship.hull < 100) {
+        ship.credits -= 15; ship.hull = Math.min(100, ship.hull + 25);
+        addLog("Docked at Tidegate: hull patched +25 for 15 cr."); sfx.dock();
+      } else if (ship.fuel >= 100 && ship.hull >= 100) {
+        addLog("Tidegate: ship already in top shape. Fly safe.");
+      } else { addLog("Tidegate: not enough credits to service the ship."); }
+      return;
+    }
+    // survey: hold-to-scan handled in update; instant tap starts it
+    scanSite = site; scanProg = 0.001;
+    return;
+  }
+  // mining: nearest asteroid with ore
+  let best = null, bd = 110;
+  for (const a of ASTEROIDS) { if (a.ore <= 0) continue; const d = dist(ship, a); if (d < bd) { bd = d; best = a; } }
+  if (best) { mineTimer = 0.001; }
+}
+function doScan(site) {
+  site.scanned = true;
+  ship.credits += 25;
+  addLog("Surveyed " + site.name + ": " + site.blurb + " (+25 cr)");
+  addFloat(site.x, site.y - site.r - 16, "+25 cr — surveyed", "#8affc1");
+  sfx.scan();
+  burst(site.x, site.y, 18, site.color, 90);
+  if (allDone()) winGame();
+}
+function winGame() {
+  state = "won"; sfx.win();
+  addLog("All contracts complete. Tidegate is paying out — mission complete!");
+}
+
+// ---------- update ----------
+function update(dt) {
+  elapsed += dt;
+  if (state !== "play") return;
+  missionT += dt;
+
+  // steering
+  const left = keys.ArrowLeft || keys.KeyA, right = keys.ArrowRight || keys.KeyD;
+  const thrust = keys.ArrowUp || keys.KeyW;
+  const brake = keys.ArrowDown || keys.KeyS;
+  if (left) ship.angle -= 3.1 * dt;
+  if (right) ship.angle += 3.1 * dt;
+
+  // autopilot (mouse click) — steers toward the marker, cancels on manual input
+  if (navTarget && !left && !right && !thrust) {
+    const dx = navTarget.x - ship.x, dy = navTarget.y - ship.y;
+    const d = Math.hypot(dx, dy);
+    const want = Math.atan2(dy, dx);
+    let diff = want - ship.angle;
+    while (diff > Math.PI) diff -= 2 * Math.PI;
+    while (diff < -Math.PI) diff += 2 * Math.PI;
+    ship.angle += Math.max(-3.1 * dt, Math.min(3.1 * dt, diff * 4 * dt));
+    if (Math.abs(diff) < 0.5 && d > 30 && ship.fuel > 0) {
+      ship.vx += Math.cos(ship.angle) * 150 * dt;
+      ship.vy += Math.sin(ship.angle) * 150 * dt;
+      ship.fuel = Math.max(0, ship.fuel - 2.2 * dt);
+      if (Math.random() < 0.6) particles.push({ x: ship.x - Math.cos(ship.angle) * 14, y: ship.y - Math.sin(ship.angle) * 14,
+        vx: -Math.cos(ship.angle) * 60 + rr(-15, 15), vy: -Math.sin(ship.angle) * 60 + rr(-15, 15), life: 0.35, color: "#ffb347" });
+    }
+    if (d < 40) navTarget = null;
+  }
+  if (thrust && ship.fuel > 0) {
+    ship.vx += Math.cos(ship.angle) * 170 * dt;
+    ship.vy += Math.sin(ship.angle) * 170 * dt;
+    ship.fuel = Math.max(0, ship.fuel - 2.6 * dt);
+    navTarget = null;
+    if (Math.random() < 0.8) particles.push({ x: ship.x - Math.cos(ship.angle) * 14, y: ship.y - Math.sin(ship.angle) * 14,
+      vx: -Math.cos(ship.angle) * 70 + rr(-18, 18), vy: -Math.sin(ship.angle) * 70 + rr(-18, 18), life: 0.4, color: "#ffb347" });
+  }
+  if (brake) { ship.vx *= Math.pow(0.12, dt); ship.vy *= Math.pow(0.12, dt); }
+  // drag + speed cap
+  ship.vx *= Math.pow(0.4, dt); ship.vy *= Math.pow(0.4, dt);
+  const sp = Math.hypot(ship.vx, ship.vy), MAXV = 340;
+  if (sp > MAXV) { ship.vx *= MAXV / sp; ship.vy *= MAXV / sp; }
+  ship.x += ship.vx * dt; ship.y += ship.vy * dt;
+  // world edge: soft bounce
+  const R = Math.hypot(ship.x, ship.y);
+  if (R > WORLD_R) { const nx = ship.x / R, ny = ship.y / R;
+    ship.x = nx * WORLD_R; ship.y = ny * WORLD_R;
+    const dot = ship.vx * nx + ship.vy * ny;
+    if (dot > 0) { ship.vx -= 2 * dot * nx; ship.vy -= 2 * dot * ny; }
+    addLog("Edge of charted space — turning back.");
+  }
+  // star heat: flying too close to the star hurts (throttled)
+  const starD = Math.hypot(ship.x - STAR.x, ship.y - STAR.y);
+  burnCd -= dt;
+  if (starD < STAR.r + 90 && burnCd <= 0) { burnCd = 0.7; damage(6, "solar burn"); }
+
+  // interact key (E): fresh press only (hold-to-scan/mining handled below)
+  const eDown = keys.KeyE && !ePrev; ePrev = keys.KeyE;
+  if (eDown) interact();
+  // scanning progress (hold E near a site)
+  const site = nearestSite(260);
+  if (!demo && !sceneParam) {
+    if (scanSite && site === scanSite && !scanSite.scanned && dist(ship, scanSite) < 260 && keys.KeyE) {
+      scanProg += dt / 1.6;
+      if (scanProg >= 1) { const s = scanSite; scanSite = null; scanProg = 0; doScan(s); }
+    } else if (!keys.KeyE) { scanSite = null; scanProg = 0; }
+  }
+  // mining progress
+  let nearRock = null, bd = 110;
+  for (const a of ASTEROIDS) { if (a.ore <= 0) continue; const d = dist(ship, a); if (d < bd) { bd = d; nearRock = a; } }
+  if (nearRock && keys.KeyE) {
+    mineTimer += dt;
+    if (mineTimer > 0.8) {
+      mineTimer = 0; nearRock.ore--; ship.ore++; ship.credits += 2;
+      addFloat(nearRock.x, nearRock.y - nearRock.r - 8, "+1 ore", "#ffd27a"); sfx.mine();
+      burst(nearRock.x, nearRock.y, 6, "#c9b48a", 70);
+      if (ship.ore >= 20 && allDone()) winGame();
+    }
+  } else mineTimer = 0;
+
+  // salvage pickup
+  for (const p of PODS) {
+    if (p.taken) continue;
+    if (dist(ship, p) < 42) {
+      p.taken = true; ship.salvage += p.val; ship.credits += p.val;
+      addFloat(p.x, p.y - 14, "+" + p.val + " salvage", "#8affc1"); sfx.pickup();
+      burst(p.x, p.y, 8, "#8affc1", 80);
+      if (ship.salvage >= 40 && allDone()) winGame();
+    }
+  }
+  // mines
+  for (const m of MINES) {
+    if (!m.armed) continue;
+    if (dist(ship, m) < 46) {
+      m.armed = false; damage(18, "mine strike near Echo Fleet");
+      burst(m.x, m.y, 22, "#ff5a5a", 200);
+    }
+  }
+  // asteroid collision
+  for (const a of ASTEROIDS) {
+    const d = dist(ship, a);
+    if (d < a.r + 12) {
+      const nx = (ship.x - a.x) / d, ny = (ship.y - a.y) / d;
+      const dot = ship.vx * nx + ship.vy * ny;
+      if (dot < 0) { ship.vx -= 1.6 * dot * nx; ship.vy -= 1.6 * dot * ny; }
+      ship.x = a.x + nx * (a.r + 13); ship.y = a.y + ny * (a.r + 13);
+      if (sp > 120) damage(8, "asteroid impact");
+    }
+    a.rot += a.vr * dt;
+  }
+  // planet collision (soft)
+  for (const s of SITES) {
+    if (s.kind === "field") continue;
+    const d = dist(ship, s);
+    if (d < s.r + 12) {
+      const nx = (ship.x - s.x) / d, ny = (ship.y - s.y) / d;
+      ship.x = s.x + nx * (s.r + 13); ship.y = s.y + ny * (s.r + 13);
+      const dot = ship.vx * nx + ship.vy * ny;
+      if (dot < 0) { ship.vx -= 1.8 * dot * nx; ship.vy -= 1.8 * dot * ny; }
+      if (sp > 150) damage(10, "hard landing on " + s.name);
+    }
+  }
+  // solar flare cycle
+  flare.next -= dt;
+  if (flare.next <= 5 && flare.next > 0 && flare.warn === 0) { flare.warn = 1; sfx.flare(); addLog("WARNING: solar flare building — get clear of the star!"); }
+  if (flare.next <= 0 && flare.ring < 0) { flare.ring = STAR.r; flare.warn = 0; flare.next = 55; flare.hit = false; }
+  if (flare.ring >= 0) {
+    flare.ring += 620 * dt;
+    if (!flare.hit && Math.abs(starD - flare.ring) < 26 && starD > STAR.r) {
+      flare.hit = true; damage(16, "caught in the solar flare");
+    }
+    if (flare.ring > WORLD_R + 400) flare.ring = -1;
+  }
+  // stranded?
+  if (ship.fuel <= 0 && sp < 8 && dist(ship, SITES[0]) > 200) {
+    state = "lost"; lostReason = "out of fuel, adrift in the dark";
+  }
+  // demo autopilot: fly a tour on its own
+  if (demo && state === "play") {
+    const target = SITES.find(s => s.kind !== "station" && !s.scanned)
+      || (ship.ore < 20 ? { x: SITES[3].x, y: SITES[3].y } : SITES[0]);
+    if (!navTarget) navTarget = { x: target.x, y: target.y };
+    if (dist(ship, target) < 240 && target.scanned === false && target.kind !== "station" && target.id !== "shallows") {
+      scanSite = target; scanProg = Math.min(1, scanProg + dt / 1.6);
+      if (scanProg >= 1) { const s = scanSite; scanSite = null; scanProg = 0; doScan(s); }
+    }
+  }
+  // particles + floats
+  for (const p of particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.life -= dt; }
+  particles = particles.filter(p => p.life > 0);
+  for (const f of FLOATS) { f.y -= 24 * dt; f.life -= dt; }
+  for (let i = FLOATS.length - 1; i >= 0; i--) if (FLOATS[i].life <= 0) FLOATS.splice(i, 1);
+  if (shake > 0) shake = Math.max(0, shake - 30 * dt);
+  // camera
+  cam.x += (ship.x - cam.x) * Math.min(1, 4 * dt);
+  cam.y += (ship.y - cam.y) * Math.min(1, 4 * dt);
+}
+
+
+// ---------- rendering ----------
+function drawStar(x, y, r, color, glow) {
+  const g = ctx.createRadialGradient(x, y, r * 0.1, x, y, r * (glow || 2.2));
+  g.addColorStop(0, color); g.addColorStop(0.35, color + "cc"); g.addColorStop(1, color + "00");
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r * (glow || 2.2), 0, 6.283); ctx.fill();
+  ctx.fillStyle = color; ctx.beginPath(); ctx.arc(x, y, r, 0, 6.283); ctx.fill();
+}
+function drawPlanet(s) {
+  const g = ctx.createRadialGradient(s.x - s.r * 0.3, s.y - s.r * 0.3, s.r * 0.1, s.x, s.y, s.r);
+  g.addColorStop(0, s.color); g.addColorStop(1, "#0a0f1e");
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, 6.283); ctx.fill();
+  ctx.strokeStyle = s.color + "66"; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, 6.283); ctx.stroke();
+  // features per kind
+  ctx.fillStyle = "rgba(0,0,0,0.25)";
+  if (s.kind === "planet") {
+    for (let i = 0; i < 5; i++) {
+      const a = i * 1.3 + s.dist, d = s.r * 0.45;
+      ctx.beginPath(); ctx.arc(s.x + Math.cos(a) * d, s.y + Math.sin(a) * d, s.r * 0.14, 0, 6.283); ctx.fill();
+    }
+  }
+  if (s.id === "verdant") { // cloud bands
+    ctx.strokeStyle = "rgba(255,255,255,0.35)"; ctx.lineWidth = 5;
+    for (let i = -1; i <= 1; i++) {
+      ctx.beginPath(); ctx.ellipse(s.x, s.y + i * s.r * 0.45, s.r * 0.95, s.r * 0.16, 0.15 * i, 0, 6.283); ctx.stroke();
+    }
+  }
+  if (s.id === "cinder") { // lava cracks
+    ctx.strokeStyle = "#ffd23c"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(s.x - s.r * 0.5, s.y + s.r * 0.1);
+    ctx.lineTo(s.x, s.y - s.r * 0.2); ctx.lineTo(s.x + s.r * 0.45, s.y + s.r * 0.3); ctx.stroke();
+  }
+  if (s.id === "choir") { // ice ring
+    ctx.strokeStyle = "rgba(207,233,255,0.5)"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.ellipse(s.x, s.y, s.r * 1.5, s.r * 0.4, -0.4, 0, 6.283); ctx.stroke();
+  }
+  if (s.kind === "derelict") { // ghost hulls
+    ctx.strokeStyle = "#b9a7ff"; ctx.lineWidth = 2;
+    for (let i = 0; i < 3; i++) {
+      const a = i * 2.1 + 0.5;
+      ctx.strokeRect(s.x + Math.cos(a) * s.r * 0.6 - 16, s.y + Math.sin(a) * s.r * 0.6 - 5, 32, 10);
+    }
+  }
+  if (s.kind === "station") { // ring station
+    ctx.strokeStyle = "#9fd8ff"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r * 0.7, 0, 6.283); ctx.stroke();
+    ctx.fillStyle = "#9fd8ff";
+    ctx.fillRect(s.x - 4, s.y - 4, 8, 8);
+    ctx.fillStyle = "#ffd23c";
+    ctx.beginPath(); ctx.arc(s.x + s.r * 0.7, s.y, 3, 0, 6.283); ctx.fill();
+  }
+  if (s.kind === "field") { // dashed boundary
+    ctx.setLineDash([8, 8]); ctx.strokeStyle = "#c9b48a88"; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, 6.283); ctx.stroke(); ctx.setLineDash([]);
+  }
+  // scanned checkmark + label
+  ctx.font = "bold 13px system-ui, sans-serif"; ctx.textAlign = "center";
+  ctx.fillStyle = s.scanned ? "#8affc1" : "#dfe8ff";
+  ctx.fillText(s.name + (s.scanned ? " ✓" : ""), s.x, s.y - s.r - 12);
+  if (scanSite === s && scanProg > 0) {
+    ctx.fillStyle = "#222"; ctx.fillRect(s.x - 52, s.y + s.r + 8, 104, 8);
+    ctx.fillStyle = "#8affc1"; ctx.fillRect(s.x - 52, s.y + s.r + 8, 104 * scanProg, 8);
+    ctx.fillStyle = "#dfe8ff"; ctx.fillText("SCANNING… " + Math.round(scanProg * 100) + "%", s.x, s.y + s.r + 32);
+  }
+}
+function drawShip() {
+  ctx.save();
+  ctx.translate(ship.x, ship.y); ctx.rotate(ship.angle);
+  // thruster flame
+  if ((keys.ArrowUp || keys.KeyW || navTarget) && ship.fuel > 0 && state === "play") {
+    ctx.fillStyle = "#ffb347";
+    ctx.beginPath(); ctx.moveTo(-12, -5); ctx.lineTo(-22 - Math.random() * 8, 0); ctx.lineTo(-12, 5); ctx.closePath(); ctx.fill();
+  }
+  ctx.fillStyle = "#e8f1ff";
+  ctx.beginPath(); ctx.moveTo(16, 0); ctx.lineTo(-10, -9); ctx.lineTo(-6, 0); ctx.lineTo(-10, 9); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#4fd18b"; ctx.beginPath(); ctx.arc(4, 0, 3.5, 0, 6.283); ctx.fill();
+  ctx.restore();
+}
+function drawMinimap() {
+  const mx = 16, my = 118, ms = 180, k = ms / (WORLD_R * 2);
+  ctx.fillStyle = "rgba(6,12,28,0.8)"; ctx.fillRect(mx, my, ms, ms);
+  ctx.strokeStyle = "#2a3a5f"; ctx.lineWidth = 1; ctx.strokeRect(mx, my, ms, ms);
+  ctx.fillStyle = "#ffd23c"; ctx.beginPath(); ctx.arc(mx + ms / 2, my + ms / 2, 4, 0, 6.283); ctx.fill();
+  for (const s of SITES) {
+    ctx.fillStyle = s.scanned ? "#8affc1" : s.color;
+    ctx.beginPath(); ctx.arc(mx + (s.x + WORLD_R) * k, my + (s.y + WORLD_R) * k, s.kind === "station" ? 4 : 3, 0, 6.283); ctx.fill();
+  }
+  ctx.fillStyle = "#fff";
+  ctx.beginPath(); ctx.arc(mx + (ship.x + WORLD_R) * k, my + (ship.y + WORLD_R) * k, 3.5, 0, 6.283); ctx.fill();
+  ctx.strokeStyle = "rgba(255,255,255,0.5)";
+  ctx.strokeRect(mx + (cam.x - W / 2 + WORLD_R) * k, my + (cam.y - H / 2 + WORLD_R) * k, W * k, H * k);
+  ctx.fillStyle = "#8fa3c8"; ctx.font = "11px system-ui, sans-serif"; ctx.textAlign = "left";
+  ctx.fillText("CHART — Kepler's Wake", mx, my - 6);
+}
+function bar(x, y, w, label, val, color) {
+  ctx.fillStyle = "#0a1226"; ctx.fillRect(x, y, w, 14);
+  ctx.fillStyle = color; ctx.fillRect(x, y, w * Math.max(0, val) / 100, 14);
+  ctx.strokeStyle = "#2a3a5f"; ctx.strokeRect(x, y, w, 14);
+  ctx.fillStyle = "#dfe8ff"; ctx.font = "bold 11px system-ui, sans-serif"; ctx.textAlign = "left";
+  ctx.fillText(label + " " + Math.round(val), x + 4, y + 11);
+}
+function render() {
+  ctx.clearRect(0, 0, W, H);
+  ctx.save();
+  if (shake > 0) ctx.translate(rr(-shake, shake) * 0.5, rr(-shake, shake) * 0.5);
+  // background
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, "#04060f"); bg.addColorStop(1, "#0a1030");
+  ctx.fillStyle = bg; ctx.fillRect(-20, -20, W + 40, H + 40);
+  const ox = -cam.x + W / 2, oy = -cam.y + H / 2;
+  // nebulae
+  for (const n of NEBULAE) {
+    const g = ctx.createRadialGradient(n.x + ox, n.y + oy, 0, n.x + ox, n.y + oy, n.r);
+    g.addColorStop(0, `hsla(${n.hue},70%,45%,0.16)`); g.addColorStop(1, "hsla(0,0%,0%,0)");
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(n.x + ox, n.y + oy, n.r, 0, 6.283); ctx.fill();
+  }
+  // stars (parallax by layer)
+  for (const s of STARS) {
+    const px = s.x * (0.85 + s.layer * 0.07) + ox, py = s.y * (0.85 + s.layer * 0.07) + oy;
+    if (px < -10 || px > W + 10 || py < -10 || py > H + 10) continue;
+    ctx.globalAlpha = 0.5 + 0.5 * Math.sin(elapsed * 1.5 + s.tw);
+    ctx.fillStyle = "#cfe0ff";
+    ctx.beginPath(); ctx.arc(px, py, s.r, 0, 6.283); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  ctx.save(); ctx.translate(ox, oy);
+  // sun
+  drawStar(STAR.x, STAR.y, STAR.r * 0.55, "#ffcf5e", 2.4);
+  ctx.fillStyle = "rgba(255,207,94,0.08)";
+  ctx.beginPath(); ctx.arc(STAR.x, STAR.y, STAR.r + 90, 0, 6.283); ctx.fill();
+  // flare ring
+  if (flare.ring >= 0) {
+    ctx.strokeStyle = "rgba(255,120,60,0.85)"; ctx.lineWidth = 14;
+    ctx.beginPath(); ctx.arc(STAR.x, STAR.y, flare.ring, 0, 6.283); ctx.stroke();
+    ctx.strokeStyle = "rgba(255,200,90,0.5)"; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.arc(STAR.x, STAR.y, flare.ring + 12, 0, 6.283); ctx.stroke();
+  }
+  // sites
+  for (const s of SITES) drawPlanet(s);
+  // asteroids
+  for (const a of ASTEROIDS) {
+    if (a.ore <= 0) continue;
+    ctx.save(); ctx.translate(a.x, a.y); ctx.rotate(a.rot);
+    ctx.fillStyle = "#8a7a5c";
+    ctx.beginPath();
+    for (let i = 0; i < 9; i++) {
+      const ang = i / 9 * 6.283, r = a.r * a.verts[i];
+      if (i === 0) ctx.moveTo(Math.cos(ang) * r, Math.sin(ang) * r);
+      else ctx.lineTo(Math.cos(ang) * r, Math.sin(ang) * r);
+    }
+    ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = "#5c4f38"; ctx.stroke();
+    ctx.restore();
+    if (a.ore >= 3) { ctx.fillStyle = "#ffd27a"; ctx.font = "10px system-ui, sans-serif"; ctx.textAlign = "center"; }
+  }
+  // salvage pods
+  for (const p of PODS) {
+    if (p.taken) continue;
+    const pulse = 0.6 + 0.4 * Math.sin(elapsed * 3 + p.ph);
+    ctx.fillStyle = `rgba(138,255,193,${pulse})`;
+    ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(Math.PI / 4);
+    ctx.fillRect(-5, -5, 10, 10); ctx.restore();
+    ctx.strokeStyle = `rgba(138,255,193,${pulse * 0.5})`;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 12 + pulse * 4, 0, 6.283); ctx.stroke();
+  }
+  // mines
+  for (const m of MINES) {
+    if (!m.armed) continue;
+    const pulse = 0.5 + 0.5 * Math.sin(elapsed * 4 + m.ph);
+    ctx.fillStyle = `rgba(255,90,90,${0.5 + pulse * 0.5})`;
+    ctx.beginPath(); ctx.arc(m.x, m.y, m.r, 0, 6.283); ctx.fill();
+    ctx.strokeStyle = "#ff5a5a";
+    for (let i = 0; i < 8; i++) {
+      const a = i / 8 * 6.283;
+      ctx.beginPath(); ctx.moveTo(m.x + Math.cos(a) * m.r, m.y + Math.sin(a) * m.r);
+      ctx.lineTo(m.x + Math.cos(a) * (m.r + 6), m.y + Math.sin(a) * (m.r + 6)); ctx.stroke();
+    }
+  }
+  // nav marker
+  if (navTarget) {
+    ctx.strokeStyle = "#ffd23c"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(navTarget.x, navTarget.y, 14 + 3 * Math.sin(elapsed * 4), 0, 6.283); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(navTarget.x - 20, navTarget.y); ctx.lineTo(navTarget.x + 20, navTarget.y);
+    ctx.moveTo(navTarget.x, navTarget.y - 20); ctx.lineTo(navTarget.x, navTarget.y + 20); ctx.stroke();
+  }
+  // particles + floats
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(0, p.life * 2);
+    ctx.fillStyle = p.color; ctx.fillRect(p.x - 2, p.y - 2, 4, 4);
+  }
+  ctx.globalAlpha = 1;
+  ctx.font = "bold 13px system-ui, sans-serif"; ctx.textAlign = "center";
+  for (const f of FLOATS) {
+    ctx.globalAlpha = Math.max(0, Math.min(1, f.life));
+    ctx.fillStyle = f.color; ctx.fillText(f.text, f.x, f.y);
+  }
+  ctx.globalAlpha = 1;
+  drawShip();
+  ctx.restore();
+
+  // ---- HUD (screen space) ----
+  ctx.fillStyle = "rgba(4,8,20,0.82)"; ctx.fillRect(0, 0, W, 46);
+  ctx.fillStyle = "#e8f1ff"; ctx.font = "bold 17px system-ui, sans-serif"; ctx.textAlign = "left";
+  ctx.fillText("ASTRAL DRIFT", 16, 29);
+  bar(190, 16, 130, "FUEL", ship.fuel, ship.fuel < 25 ? "#ff5a5a" : "#4fa8ff");
+  bar(340, 16, 130, "HULL", ship.hull, ship.hull < 30 ? "#ff5a5a" : "#4fd18b");
+  ctx.fillStyle = "#ffe9a8"; ctx.font = "bold 14px system-ui, sans-serif";
+  ctx.fillText("◈ " + ship.credits + " cr", 500, 29);
+  ctx.fillText("⛏ " + ship.ore + " ore", 600, 29);
+  ctx.fillText("▣ " + ship.salvage + " salvage", 700, 29);
+  ctx.fillStyle = "#8fa3c8"; ctx.font = "13px system-ui, sans-serif";
+  ctx.fillText("T+" + fmtTime(missionT), 850, 29);
+  ctx.fillText(muted ? "MUTED (M)" : "SOUND ON (M)", 950, 29);
+  ctx.fillStyle = "#5b6b8c"; ctx.font = "12px system-ui, sans-serif";
+  ctx.fillText("KEPLER'S WAKE · SEED 20261204", 1080, 29);
+
+  // objectives panel
+  ctx.fillStyle = "rgba(6,12,28,0.8)"; ctx.fillRect(16, 56, 210, 52 + contracts().length * 22);
+  ctx.fillStyle = "#e8f1ff"; ctx.font = "bold 12px system-ui, sans-serif";
+  ctx.fillText("CONTRACTS", 28, 76);
+  contracts().forEach((c, i) => {
+    ctx.fillStyle = c.done ? "#8affc1" : "#dfe8ff";
+    ctx.fillText((c.done ? "✓ " : "○ ") + c.label, 28, 98 + i * 22);
+    ctx.fillStyle = "#8fa3c8"; ctx.textAlign = "right";
+    ctx.fillText(c.prog, 214, 98 + i * 22); ctx.textAlign = "left";
+  });
+  drawMinimap();
+
+  // log panel
+  ctx.fillStyle = "rgba(6,12,28,0.8)"; ctx.fillRect(W - 316, 56, 300, 30 + log.length * 20);
+  ctx.fillStyle = "#e8f1ff"; ctx.font = "bold 12px system-ui, sans-serif";
+  ctx.fillText("SHIP'S LOG", W - 304, 76);
+  ctx.font = "12px system-ui, sans-serif";
+  log.forEach((e, i) => {
+    ctx.fillStyle = i === 0 ? "#ffe9a8" : "#aebadb";
+    const txt = "[" + e.t + "] " + e.text;
+    ctx.fillText(txt.length > 44 ? txt.slice(0, 44) + "…" : txt, W - 304, 98 + i * 20);
+  });
+
+  // flare warning
+  if (flare.warn) {
+    ctx.fillStyle = "rgba(255,90,60,0.9)"; ctx.font = "bold 16px system-ui, sans-serif"; ctx.textAlign = "center";
+    ctx.fillText("⚠ SOLAR FLARE INCOMING — CLEAR THE STAR ⚠", W / 2, 78);
+    ctx.textAlign = "left";
+  }
+  // context hint
+  if (state === "play") {
+    const site = nearestSite(260);
+    let hint = "";
+    if (site && site.kind === "station") hint = "Press E — dock at Tidegate (refuel / repair)";
+    else if (site && !site.scanned) hint = "Hold E — survey " + site.name;
+    else if (site && site.scanned) hint = site.name + " surveyed ✓";
+    else {
+      let nearRock = null, bd = 110;
+      for (const a of ASTEROIDS) { if (a.ore <= 0) continue; const d = dist(ship, a); if (d < bd) { bd = d; nearRock = a; } }
+      if (nearRock) hint = "Hold E — mine this rock (" + nearRock.ore + " ore left)";
+    }
+    if (hint) {
+      ctx.fillStyle = "rgba(6,12,28,0.85)";
+      const wdt = ctx.measureText(hint).width + 28;
+      ctx.fillRect(W / 2 - wdt / 2, H - 52, wdt, 30);
+      ctx.fillStyle = "#ffe9a8"; ctx.font = "bold 14px system-ui, sans-serif"; ctx.textAlign = "center";
+      ctx.fillText(hint, W / 2, H - 32); ctx.textAlign = "left";
+    }
+  }
+  // overlays
+  if (state === "title") {
+    ctx.fillStyle = "rgba(3,5,14,0.72)"; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#ffe9a8"; ctx.font = "bold 54px system-ui, sans-serif";
+    ctx.fillText("ASTRAL DRIFT", W / 2, 250);
+    ctx.fillStyle = "#8affc1"; ctx.font = "bold 22px system-ui, sans-serif";
+    ctx.fillText("— Salvage Run · Kepler's Wake —", W / 2, 292);
+    ctx.fillStyle = "#dfe8ff"; ctx.font = "16px system-ui, sans-serif";
+    ctx.fillText("Five sites. One battered ship. A hold full of other people's treasure.", W / 2, 340);
+    ctx.fillText("Recover 40 salvage, survey all 5 sites, mine 20 ore — then come home rich.", W / 2, 368);
+    ctx.fillText("Fly with W A S D or arrow keys · hold E to survey / mine / dock · click to autopilot", W / 2, 408);
+    ctx.fillText("Beware solar flares, mines near Echo Fleet, and the rocks in The Shallows.", W / 2, 436);
+    ctx.fillStyle = "#ffd23c"; ctx.font = "bold 20px system-ui, sans-serif";
+    ctx.fillText(state === "title" ? "▶  CLICK OR PRESS ENTER TO LAUNCH  ◀" : "", W / 2, 500);
+    ctx.textAlign = "left";
+  }
+  if (state === "paused") {
+    ctx.fillStyle = "rgba(3,5,14,0.6)"; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "#e8f1ff"; ctx.font = "bold 40px system-ui, sans-serif"; ctx.textAlign = "center";
+    ctx.fillText("PAUSED", W / 2, H / 2); ctx.font = "16px system-ui, sans-serif";
+    ctx.fillText("Press P to resume · R is not needed here, pilot.", W / 2, H / 2 + 34);
+    ctx.textAlign = "left";
+  }
+  if (state === "won" || state === "lost") {
+    ctx.fillStyle = "rgba(3,5,14,0.78)"; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = "center";
+    if (state === "won") {
+      ctx.fillStyle = "#8affc1"; ctx.font = "bold 44px system-ui, sans-serif";
+      ctx.fillText("MISSION COMPLETE", W / 2, 300);
+      ctx.fillStyle = "#ffe9a8"; ctx.font = "bold 24px system-ui, sans-serif";
+      ctx.fillText("Score: " + score() + "  ·  " + ship.credits + " cr  ·  " + ship.ore + " ore  ·  " + ship.salvage + " salvage", W / 2, 352);
+      ctx.fillStyle = "#dfe8ff"; ctx.font = "16px system-ui, sans-serif";
+      ctx.fillText("Tidegate paid out in full. The Wake is yours, salvage-runner.", W / 2, 392);
+    } else {
+      ctx.fillStyle = "#ff6a5a"; ctx.font = "bold 44px system-ui, sans-serif";
+      ctx.fillText("SHIP LOST", W / 2, 300);
+      ctx.fillStyle = "#dfe8ff"; ctx.font = "16px system-ui, sans-serif";
+      ctx.fillText(lostReason + ". The Wake keeps what it takes.", W / 2, 352);
+      ctx.fillText("Salvage " + ship.salvage + " · Ore " + ship.ore + " · Surveys " +
+        SITES.filter(s => s.kind !== "station" && s.scanned).length + " / 5", W / 2, 392);
+    }
+    ctx.fillStyle = "#ffd23c"; ctx.font = "bold 18px system-ui, sans-serif";
+    ctx.fillText("Press R to fly again", W / 2, 450);
+    ctx.textAlign = "left";
+  }
+  ctx.restore();
+}
+
+// ---------- staged scenes (for screenshots: ?scene=cruise|survey|victory) ----------
+function applyScene(name) {
+  if (name === "cruise") {
+    state = "play";
+    ship.x = SITES[1].x - 260; ship.y = SITES[1].y - 160;
+    ship.vx = 150; ship.vy = 60; ship.angle = 0.4;
+    ship.fuel = 76; ship.hull = 88; ship.salvage = 23; ship.ore = 9; ship.credits = 148;
+    missionT = 754;
+    navTarget = { x: SITES[1].x, y: SITES[1].y };
+    log = [
+      { t: "12:34", text: "Picked up a drifting cargo pod (+6 salvage)." },
+      { t: "11:02", text: "Surveyed Cinder: ash plains, old drones. (+25 cr)" },
+      { t: "09:41", text: "Mined 3 ore in The Shallows." },
+      { t: "08:15", text: "Solar flare grazed the hull (-16)." },
+      { t: "06:03", text: "Left Tidegate Station. The Wake is yours." },
+    ];
+  } else if (name === "survey") {
+    state = "play";
+    SITES[2].scanned = true; SITES[1].scanned = true;
+    ship.x = SITES[2].x - 150; ship.y = SITES[2].y + 120;
+    ship.vx = 20; ship.vy = -12; ship.angle = -0.9;
+    ship.fuel = 61; ship.hull = 94; ship.salvage = 31; ship.ore = 14; ship.credits = 231;
+    missionT = 1233;
+    log = [
+      { t: "20:33", text: "Surveyed Verdant: a downed freighter under the clouds. (+25 cr)" },
+      { t: "18:20", text: "Mined 5 ore in The Shallows." },
+      { t: "15:47", text: "Surveyed Cinder: ash plains, old drones. (+25 cr)" },
+      { t: "12:34", text: "Picked up a drifting cargo pod (+6 salvage)." },
+      { t: "06:03", text: "Left Tidegate Station. The Wake is yours." },
+    ];
+    scanSite = SITES[4]; scanProg = 0.45; // mid-scan of Echo Fleet
+    ship.x = SITES[4].x - 170; ship.y = SITES[4].y + 90;
+  } else if (name === "victory") {
+    state = "won";
+    ship.salvage = 40; ship.ore = 24; ship.credits = 486; ship.hull = 71; ship.fuel = 34;
+    missionT = 2140;
+    SITES.forEach(s => { if (s.kind !== "station") s.scanned = true; });
+    log = [
+      { t: "35:40", text: "All contracts complete. Tidegate is paying out!" },
+      { t: "33:12", text: "Surveyed Pale Choir: the vents sing. (+25 cr)" },
+      { t: "28:05", text: "Mined the last ore in The Shallows." },
+      { t: "20:33", text: "Surveyed Verdant: a downed freighter. (+25 cr)" },
+    ];
+  }
+  cam.x = ship.x; cam.y = ship.y;
+}
+if (sceneParam) applyScene(sceneParam);
+else if (demo) { state = "play"; addLog("Demo autopilot engaged — sit back, pilot."); }
+
+// ---------- main loop ----------
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  update(dt);
+  render();
+  requestAnimationFrame(frame);
+}
+if (!sceneParam) addLog("Welcome to Kepler's Wake. Contracts are posted — good hunting.");
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
